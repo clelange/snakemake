@@ -1,28 +1,39 @@
 import functools
+import hashlib
 import os
+import sqlite3
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable
 
 import psutil
+from snakemake_interface_common.exceptions import WorkflowError
 from sqlalchemy import (
+    JSON,
+    Column,
     create_engine,
-    select,
     delete,
     event,
     inspect,
+    select,
     text,
 )
-from sqlalchemy.engine.url import make_url, URL
+from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import DeclarativeBase, Session
-from sqlmodel import SQLModel, Field
-import sqlite3
+from sqlmodel import Field, SQLModel
 
-from snakemake.persistence import MetadataRecord, PersistenceBase
-from snakemake.logging import logger
 import snakemake.exceptions
+from snakemake.logging import logger
+from snakemake.persistence import (
+    DetachedJobRecord,
+    DetachedRunInfo,
+    DetachedRunRecord,
+    MetadataRecord,
+    PersistenceBase,
+)
 
 
 class SettingsORM(SQLModel, table=True):
@@ -48,6 +59,19 @@ class LockORM(SQLModel, table=True):
     lock_type: str = Field(primary_key=True)
 
 
+class DetachedRunRecordORM(DetachedRunInfo, table=True):
+    __tablename__ = "snakemake_detached_runs"
+    namespace: str = Field(primary_key=True)
+    manifest: dict | None = Field(default=None, sa_column=Column(JSON))
+
+
+class DetachedJobORM(SQLModel, table=True):
+    __tablename__ = "snakemake_detached_jobs"
+    epoch: str = Field(primary_key=True)
+    job_key: str = Field(primary_key=True)
+    record: dict = Field(sa_column=Column(JSON, nullable=False))
+
+
 class DbPersistence(PersistenceBase):
     def __init__(
         self,
@@ -65,10 +89,6 @@ class DbPersistence(PersistenceBase):
             warn_only=warn_only,
             path=path,
         )
-
-        # use the absolute workdir path as a namespace
-        # to allow using the same db for multiple different Snakemake instances running in different directories
-        self.namespace = str(self.path.absolute())
 
         # using custom LRU to be able to clear specific keys only, see https://stackoverflow.com/a/52101715
         self._metadata_cache = OrderedDict()
@@ -88,9 +108,22 @@ class DbPersistence(PersistenceBase):
         busy_timeout = self._get_busy_timeout()
 
         self.engine = create_engine(db_url)
+        self._backend_fingerprint = self._database_fingerprint(parsed_url)
+        self._uses_default_sqlite = (
+            parsed_url.get_backend_name() == "sqlite"
+            and parsed_url.database is not None
+            and Path(parsed_url.database).absolute() == self.path / "metadata.db"
+        )
         self._attach_sqlite_pragmas(is_network_fs, busy_timeout)
 
-        SQLModel.metadata.create_all(self.engine)
+        # Two ordinary workflows can be the first to open an older shared DB.
+        # DDL errors are benign only if the other transaction created this table.
+        for table in SQLModel.metadata.sorted_tables:
+            try:
+                table.create(self.engine, checkfirst=True)
+            except (IntegrityError, OperationalError, ProgrammingError):
+                if not inspect(self.engine).has_table(table.name):
+                    raise
         self._migrate_schema()
 
     def _migrate_schema(self) -> None:
@@ -99,31 +132,25 @@ class DbPersistence(PersistenceBase):
         never alters existing tables. Add one idempotent step per schema change.
         """
 
-        def get_columns():
-            return {
-                col["name"]
-                for col in inspect(self.engine).get_columns("snakemake_metadata")
-            }
+        def ensure_column(table, name, dtype):
+            def has_column():
+                return any(
+                    col["name"] == name
+                    for col in inspect(self.engine).get_columns(table)
+                )
 
-        columns = get_columns()
-        with self.engine.begin() as conn:
+            if has_column():
+                return
+            try:
+                with self.engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {dtype}"))
+            except (OperationalError, ProgrammingError):
+                # Another process may have upgraded the same database concurrently.
+                if not has_column():
+                    raise
 
-            def ensure_column(name, dtype):
-                if name not in columns:
-                    try:
-                        conn.execute(
-                            text(
-                                f"ALTER TABLE snakemake_metadata ADD COLUMN {name} {dtype}"
-                            )
-                        )
-                    except (OperationalError, ProgrammingError):
-                        conn.rollback()
-                        if name not in get_columns():
-                            # Column still does not exist after attempted addition, raise error.
-                            # Otherwise, the OperationalError was due to a concurrent column addition, so we can ignore it.
-                            raise
-
-            ensure_column("software", "JSON")  # added in #3339
+        ensure_column("snakemake_metadata", "software", "JSON")  # added in #3339
+        ensure_column("snakemake_detached_runs", "manifest", "JSON")
 
     def _check_network_fs(self, parsed_url: URL) -> bool:
         """
@@ -301,10 +328,114 @@ class DbPersistence(PersistenceBase):
                 stmt = select(MetadataRecordORM.external_jobid).where(
                     MetadataRecordORM.namespace == self.namespace,
                     MetadataRecordORM.target.in_(chunk),
+                    MetadataRecordORM.incomplete == True,
                     MetadataRecordORM.external_jobid.is_not(None),
                 )
                 result.update(session.scalars(stmt).all())
         return result
+
+    def _read_detached_run(self) -> DetachedRunRecord | None:
+        with Session(self.engine) as session:
+            record = session.get(DetachedRunRecordORM, self.namespace)
+            return DetachedRunRecord.model_validate(record) if record else None
+
+    def _create_detached_run(self, record: DetachedRunRecord) -> None:
+        url = self.engine.url
+        if url.get_backend_name() == "sqlite" and (
+            not url.database
+            or ":memory:" in url.database
+            or url.query.get("mode") == "memory"
+        ):
+            raise WorkflowError("Detaching requires a persistent database.")
+        with Session(self.engine) as session:
+            session.add(DetachedRunRecordORM(**record.model_dump(mode="json")))
+            try:
+                session.commit()
+            except IntegrityError as e:
+                session.rollback()
+                raise WorkflowError(
+                    "A detached Snakemake execution is already registered for this "
+                    "workflow directory."
+                ) from e
+
+    def _write_detached_run(self, record: DetachedRunRecord) -> None:
+        with Session(self.engine) as session:
+            orm_record = session.get(DetachedRunRecordORM, self.namespace)
+            if orm_record is None:
+                raise WorkflowError(
+                    "No detached Snakemake execution is registered for this "
+                    "workflow directory."
+                )
+            orm_record.sqlmodel_update(record.model_dump(mode="json"))
+            session.add(orm_record)
+            session.commit()
+
+    def _delete_detached_run(self) -> bool:
+        with Session(self.engine) as session:
+            if record := session.get(DetachedRunRecordORM, self.namespace):
+                session.delete(record)
+                session.commit()
+                return True
+        return False
+
+    @property
+    def _detached_backend(self):
+        return self._backend_fingerprint
+
+    @staticmethod
+    def _database_fingerprint(url):
+        backend = url.get_backend_name()
+        if backend == "sqlite" and url.database and url.database != ":memory:":
+            url = url.set(database=os.path.abspath(url.database))
+        # Share only a fingerprint. Password rotation and driver changes
+        # do not change the identity of a database.
+        location = url._replace(drivername=backend, password=None)
+        return "db:" + hashlib.sha256(str(location).encode()).hexdigest()
+
+    def _read_detached_jobs(self, epoch):
+        with Session(self.engine) as session:
+            stmt = (
+                select(DetachedJobORM.record)
+                .where(DetachedJobORM.epoch == str(epoch))
+                .order_by(DetachedJobORM.job_key)
+            )
+            return [
+                DetachedJobRecord.model_validate(row) for row in session.scalars(stmt)
+            ]
+
+    def _write_detached_jobs(self, epoch, jobs):
+        with Session(self.engine) as session:
+            for job in jobs:
+                session.merge(
+                    DetachedJobORM(
+                        epoch=str(epoch),
+                        job_key=job.storage_key,
+                        record=job.model_dump(mode="json"),
+                    )
+                )
+            session.commit()
+
+    def _delete_detached_jobs(self, epoch):
+        with self.engine.begin() as conn:
+            conn.execute(
+                delete(DetachedJobORM).where(DetachedJobORM.epoch == str(epoch))
+            )
+
+    @contextmanager
+    def _backend_controller_lock(self):
+        # Honor DB controllers using another mount of the same namespace, as
+        # well as the controller lock used by earlier versions.
+        self._write_locks("detached-run", [self.namespace])
+        try:
+            yield
+        finally:
+            with self.engine.begin() as conn:
+                conn.execute(
+                    delete(LockORM).where(
+                        LockORM.namespace == self.namespace,
+                        LockORM.lock_type == "detached-run",
+                    )
+                )
 
     def _read_locks(self) -> Iterable[tuple[str, str]]:
         with Session(self.engine) as session:
@@ -332,8 +463,21 @@ class DbPersistence(PersistenceBase):
 
     def _delete_locks(self) -> None:
         with Session(self.engine) as session:
-            session.execute(delete(LockORM).where(LockORM.namespace == self.namespace))
+            session.execute(
+                delete(LockORM).where(
+                    LockORM.namespace == self.namespace,
+                    LockORM.lock_type != "detached-run",
+                )
+            )
             session.commit()
+
+    def cleanup_locks(self) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(delete(LockORM).where(LockORM.namespace == self.namespace))
+        directory = self.path / "locks"
+        (directory / "detached-run.lock").unlink(missing_ok=True)
+        for token in directory.glob("backend-*.*"):
+            token.unlink(missing_ok=True)
 
 
 @functools.cache

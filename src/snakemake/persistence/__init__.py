@@ -1,32 +1,59 @@
-from snakemake.common.misc import is_serializable
 import asyncio
+import hashlib
+import json
 import os
 import shutil
+import threading
 import time
 from abc import abstractmethod
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
+from pprint import pformat
 from typing import (
     Any,
     Callable,
     Iterable,
+    NamedTuple,
 )
+from uuid import UUID, uuid4
 
+from snakemake_interface_common.exceptions import WorkflowError
 from snakemake_interface_executor_plugins.persistence import (
     PersistenceExecutorInterface,
 )
 from snakemake_interface_executor_plugins.settings import ExecMode
-from sqlalchemy import Column, JSON
-from sqlmodel import SQLModel, Field
+from sqlalchemy import JSON, Column
+from sqlmodel import Field, SQLModel
 
-from snakemake.io import get_flag_value, is_flagged, _IOFile, IOCache
-from snakemake.logging import logger
 import snakemake.exceptions
+from snakemake.common.misc import is_serializable
+from snakemake.io import IOCache, _IOFile, get_flag_value, is_flagged
+from snakemake.logging import logger
+from snakemake.persistence.detached import (
+    input_symlink_targets,
+    legacy_sqlite_session_active,
+    local_path_key,
+    publish_json,
+    sync_directory,
+)
 
 RECORD_FORMAT_VERSION = 7
 UNREPRESENTABLE = object()
+
+
+class DetachedRunState(StrEnum):
+    DETACHING = "detaching"
+    DETACHED = "detached"
+    FAILED = "failed"
+
+
+ACTIVE_DETACHED_RUN_STATES = {
+    DetachedRunState.DETACHING,
+    DetachedRunState.DETACHED,
+}
 
 
 class MetadataRecord(SQLModel):
@@ -62,6 +89,103 @@ class MetadataRecord(SQLModel):
 
     def items(self):
         return self.model_dump().items()
+
+
+class DetachedJobProvenance(SQLModel):
+    params: list[tuple[str | None, str]]
+    shellcmd: str | None
+    code: str | None
+
+
+class DetachedJobRecord(SQLModel):
+    members: list[str]
+    outputs: list[str]
+    # Older manifests recorded only writes.
+    inputs: list[str] | None = None
+    input_symlinks: dict[str, str] | None = None
+    provenance: dict[str, DetachedJobProvenance] | None = None
+    external_jobid: str | None = None
+    postprocessed: bool = False
+    attempt: int | None = None
+
+    @property
+    def identity(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return tuple(self.members), tuple(self.outputs)
+
+    @property
+    def storage_key(self) -> str:
+        return hashlib.sha256(json.dumps(self.identity).encode()).hexdigest()
+
+
+class SourceArchiveInfo(NamedTuple):
+    query: str
+    checksum: str
+
+
+class DetachedRunManifest(SQLModel):
+    # Each full snapshot starts a new set of incremental job updates.
+    job_epoch: UUID | None = None
+    run_id: str = Field(default_factory=lambda: str(uuid4()))
+    jobs: list[DetachedJobRecord] = Field(default_factory=list)
+    source_archive: SourceArchiveInfo | None = None
+    jobs_finished: bool = False
+    # A legacy controller already passed its start hook before submitting work.
+    started: bool = True
+    success_hook_started: bool = False
+    completed: bool = False
+
+    @property
+    def pending_outputs(self) -> set[str]:
+        return {
+            out for job in self.jobs if not job.postprocessed for out in job.outputs
+        }
+
+    @property
+    def owned_input_keys(self) -> set[str]:
+        keys = set()
+        for job in self.jobs:
+            if job.postprocessed or job.inputs is None:
+                continue
+            keys.update(job.inputs)
+            symlinks = job.input_symlinks
+            if symlinks is None:
+                symlinks = input_symlink_targets(job.inputs)
+            keys.update(symlinks.values())
+        return keys
+
+    @property
+    def owned_output_keys(self) -> set[str]:
+        keys = self.pending_outputs
+        for job in self.jobs:
+            if job.inputs is None and not job.postprocessed:
+                # Old manifests did not distinguish storage queries from paths.
+                for output in job.outputs:
+                    keys.add("storage:" + output)
+                    if os.path.isabs(output):
+                        keys.add(local_path_key(output))
+        return keys
+
+
+class DetachedRunInfo(SQLModel):
+    state: DetachedRunState = DetachedRunState.DETACHING
+    created_at: float
+    updated_at: float
+    executor: str
+    namespace: str
+    message: str | None = None
+
+
+class DetachedRunRecord(DetachedRunInfo):
+    # Older run records have no ownership information and need manual recovery.
+    manifest: DetachedRunManifest | None = None
+
+    @property
+    def completed(self) -> bool:
+        return self.manifest is not None and self.manifest.completed
+
+    @property
+    def active(self) -> bool:
+        return self.state in ACTIVE_DETACHED_RUN_STATES and not self.completed
 
 
 @dataclass
@@ -190,10 +314,10 @@ class PersistenceBase(
         warn_only=False,
         path: Path | None = None,
     ):
-        if path is None:
-            self._path = Path(os.path.abspath(".snakemake"))
-        else:
-            self._path = path
+        self._path = Path(path or ".snakemake").absolute()
+        self._controller_thread = None
+        self._locked_job_epoch = None
+        self._uses_default_sqlite = False
         os.makedirs(self.path, exist_ok=True)
 
         self.dag = dag
@@ -369,9 +493,346 @@ class PersistenceBase(
         """
         ...
 
+    @abstractmethod
+    def _read_detached_run(self) -> DetachedRunRecord | None:
+        """Read the active detached-run record, if present."""
+        ...
+
+    @abstractmethod
+    def _create_detached_run(self, record: DetachedRunRecord) -> None:
+        """Create a detached-run record without replacing an existing record."""
+        ...
+
+    @abstractmethod
+    def _write_detached_run(self, record: DetachedRunRecord) -> None:
+        """Replace an existing detached-run record."""
+        ...
+
+    @abstractmethod
+    def _delete_detached_run(self) -> bool:
+        """Delete the active detached-run record, if present."""
+        ...
+
+    @abstractmethod
+    def _read_detached_jobs(self, epoch: UUID) -> Iterable[DetachedJobRecord]: ...
+
+    @abstractmethod
+    def _write_detached_jobs(
+        self, epoch: UUID, jobs: Iterable[DetachedJobRecord]
+    ) -> None: ...
+
+    @abstractmethod
+    def _delete_detached_jobs(self, epoch: UUID) -> None: ...
+
+    @property
+    def _owner_path(self):
+        return self.path / "detached-run-owner.json"
+
+    @property
+    def _detached_backend(self):
+        return "file"
+
+    def _backend_controller_lock(self):
+        return nullcontext()
+
+    @contextmanager
+    def lock_detached_run(self):
+        """Serialize controllers across persistence backends in this workdir."""
+        if self._controller_thread == threading.get_ident():
+            yield
+            return
+        directory = self.path / "locks"
+        directory.mkdir(exist_ok=True)
+        lock = directory / "detached-run.lock"
+        try:
+            lock.touch(exist_ok=False)
+        except FileExistsError as e:
+            raise snakemake.exceptions.LockException() from e
+        self._controller_thread = threading.get_ident()
+        try:
+            with self._backend_controller_lock():
+                yield
+        finally:
+            self._locked_job_epoch = None
+            self._controller_thread = None
+            lock.unlink(missing_ok=True)
+
     def _get_key(self, f: _IOFile) -> str:
         assert isinstance(f, _IOFile)
         return str(f.storage_object.query if f.is_storage else f)
+
+    def legacy_detached_output_key(self, f: _IOFile) -> str:
+        return self._get_key(f) if f.is_storage else os.path.abspath(f)
+
+    def detached_output_key(self, f: _IOFile) -> str:
+        if f.is_storage:
+            return "storage:" + self._get_key(f)
+        return local_path_key(f)
+
+    def describe_detached_job(self, job: Any) -> DetachedJobRecord:
+        members = job.jobs if job.is_group() else (job,)
+        inputs = sorted(
+            {self.detached_output_key(f) for member in members for f in member.input}
+        )
+        return DetachedJobRecord(
+            members=sorted(member.uuid() for member in members),
+            inputs=inputs,
+            input_symlinks=input_symlink_targets(inputs),
+            outputs=sorted(
+                {
+                    self.detached_output_key(f)
+                    for member in members
+                    for f in member.output
+                }
+            ),
+        )
+
+    def detached_job_provenance(self, job) -> dict[str, DetachedJobProvenance]:
+        def serialize(value):
+            # A fresh controller can iterate sets in a different order, including
+            # sets nested in parameters. Preserve positional and dict order.
+            if isinstance(value, (list, tuple, dict, set, frozenset)):
+                return pformat(value, width=1, sort_dicts=False)
+            return self._serialize_param(value)
+
+        members = job.jobs if job.is_group() else (job,)
+        return {
+            member.uuid(): DetachedJobProvenance(
+                params=[
+                    (name, serialized)
+                    for name, value in member.params._allitems()
+                    if isinstance(serialized := serialize(value), str)
+                ],
+                shellcmd=member.shellcmd,
+                code=self._code(member.rule),
+            )
+            for member in members
+        }
+
+    @property
+    def namespace(self) -> str:
+        return str(self.path)
+
+    def detached_run(self) -> DetachedRunRecord | None:
+        has_owner = self._check_detached_backend()
+        while True:
+            record = self._read_detached_run()
+            manifest = record.manifest if record else None
+            if manifest is None or manifest.job_epoch is None:
+                break
+            jobs = {job.identity: job for job in manifest.jobs}
+            for job in self._read_detached_jobs(manifest.job_epoch):
+                jobs[job.identity] = job
+            # A controller can checkpoint and retire an epoch during this read.
+            current = self._read_detached_run()
+            if current != record:
+                continue
+            manifest.jobs = list(jobs.values())
+            break
+        if record is None and has_owner and self._check_detached_backend():
+            raise WorkflowError(
+                "The detached execution marker exists but its session is missing. "
+                "Verify its jobs with the executor before clearing the marker."
+            )
+        if record is not None and record.namespace != self.namespace:
+            raise WorkflowError(
+                "Detached Snakemake execution belongs to persistence namespace "
+                f"{record.namespace!r}, not {self.namespace!r}."
+            )
+        return record
+
+    def _check_detached_backend(self):
+        try:
+            owner = self._owner_path.read_text()
+        except FileNotFoundError:
+            # A previous release had no shared marker. Its file and default
+            # SQLite stores are discoverable from the workflow directory.
+            if not self._uses_default_sqlite and legacy_sqlite_session_active(
+                self.path / "metadata.db", self.namespace
+            ):
+                raise WorkflowError(
+                    "A detached execution uses the default SQLite database."
+                )
+            if self._detached_backend != "file":
+                try:
+                    header = (self.path / "detached-run.json").read_bytes()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if DetachedRunRecord.model_validate_json(header).active:
+                        raise WorkflowError(
+                            "A detached execution uses file persistence."
+                        )
+            return False
+        try:
+            backend = json.loads(owner)
+        except ValueError as e:
+            raise WorkflowError(
+                f"Corrupted detached execution marker {self._owner_path}."
+            ) from e
+        if backend != self._detached_backend:
+            raise WorkflowError(
+                "This workflow directory has a detached execution using a different "
+                "persistence backend or database. Use its original persistence settings."
+            )
+
+        return True
+
+    @contextmanager
+    def register_workflow_backend(self):
+        """Announce an ordinary controller before checking for detached ownership."""
+        directory = self.path / "locks"
+        directory.mkdir(exist_ok=True)
+        token = (
+            directory
+            / f"backend-{self._detached_backend.replace(':', '-')}.{uuid4().hex}"
+        )
+        token.touch(exist_ok=False)
+        try:
+            self._check_detached_backend()
+            yield
+        finally:
+            token.unlink(missing_ok=True)
+
+    def _release_detached_owner(self):
+        self._owner_path.unlink(missing_ok=True)
+        sync_directory(self.path)
+
+    def begin_detached_run(
+        self, executor: str, message: str | None = None
+    ) -> DetachedRunRecord:
+        with self.lock_detached_run():
+            existing = self.detached_run()
+            if existing is not None and existing.active:
+                raise WorkflowError(
+                    "A detached Snakemake execution is already registered for this "
+                    f"workflow directory with executor {existing.executor!r}."
+                )
+
+            now = time.time()
+            record = DetachedRunRecord(
+                created_at=now,
+                updated_at=now,
+                executor=executor,
+                namespace=self.namespace,
+                message=message,
+                manifest=DetachedRunManifest(job_epoch=uuid4(), started=False),
+            )
+            # Reserve the backend before publishing any state or submitting a job.
+            publish_json(self._owner_path, self._detached_backend)
+            # Publish first. A concurrent ordinary run registers before it
+            # checks our marker, so at least one controller sees the other.
+            own_prefix = f"backend-{self._detached_backend.replace(':', '-')}."
+            if any(
+                not token.name.startswith(own_prefix)
+                for token in (self.path / "locks").glob("backend-*.*")
+            ):
+                self._release_detached_owner()
+                raise WorkflowError(
+                    "Another workflow is using a different persistence backend or database."
+                )
+            if existing is None:
+                try:
+                    self._create_detached_run(record)
+                except Exception:
+                    if self._read_detached_run() is None:
+                        self._release_detached_owner()
+                    raise
+            else:
+                self._write_detached_run(record)
+                if existing.manifest and existing.manifest.job_epoch:
+                    self._delete_detached_jobs(existing.manifest.job_epoch)
+            return record
+
+    def transition_detached_run(
+        self,
+        state: DetachedRunState,
+        message: str | None = None,
+        expected_state: DetachedRunState | None = None,
+    ) -> DetachedRunRecord:
+        with self.lock_detached_run():
+            record = self.detached_run()
+            if record is None:
+                raise WorkflowError(
+                    "No detached Snakemake execution is registered for this workflow "
+                    "directory."
+                )
+            if expected_state is not None and record.state is not expected_state:
+                raise WorkflowError(
+                    "Cannot transition detached Snakemake execution from state "
+                    f"{record.state.value!r}; expected {expected_state.value!r}."
+                )
+            record.state = state
+            record.message = message
+            self.save_detached_run(record)
+            return record
+
+    def save_detached_run(self, record: DetachedRunRecord) -> None:
+        """Persist progress while the controller owns the workflow locks."""
+        with self.lock_detached_run():
+            self._check_detached_backend()
+            previous = self._read_detached_run()
+            if previous is None or (
+                previous.manifest
+                and record.manifest
+                and (
+                    previous.manifest.run_id != record.manifest.run_id
+                    or previous.manifest.job_epoch != record.manifest.job_epoch
+                )
+            ):
+                raise WorkflowError(
+                    "The detached execution changed before it could be saved."
+                )
+            if record.active and not self._owner_path.exists():
+                publish_json(self._owner_path, self._detached_backend)
+            snapshot = record.model_copy(update={"updated_at": time.time()})
+            if record.manifest:
+                snapshot.manifest = record.manifest.model_copy(
+                    update={"job_epoch": uuid4()}
+                )
+            self._write_detached_run(snapshot)
+            record.updated_at = snapshot.updated_at
+            if record.manifest:
+                record.manifest.job_epoch = snapshot.manifest.job_epoch
+            self._locked_job_epoch = None
+            if previous.manifest and previous.manifest.job_epoch:
+                self._delete_detached_jobs(previous.manifest.job_epoch)
+            if not record.active:
+                self._release_detached_owner()
+
+    def save_detached_jobs(
+        self, record: DetachedRunRecord, jobs: Iterable[DetachedJobRecord]
+    ):
+        """Persist only changed jobs while the controller holds the session lock."""
+        if self._controller_thread is None:
+            raise WorkflowError("Updating detached jobs requires the controller lock.")
+        epoch = record.manifest.job_epoch
+        if epoch is None:
+            raise WorkflowError(
+                "Checkpoint the legacy detached session before updating its jobs."
+            )
+        if self._locked_job_epoch != epoch:
+            current = self._read_detached_run()
+            if (
+                current is None
+                or current.manifest is None
+                or current.manifest.job_epoch != epoch
+            ):
+                raise WorkflowError(
+                    "The detached session changed before recording job progress."
+                )
+            self._locked_job_epoch = epoch
+        self._write_detached_jobs(epoch, jobs)
+
+    def delete_detached_run(self) -> bool:
+        with self.lock_detached_run():
+            self._check_detached_backend()
+            previous = self._read_detached_run()
+            deleted = self._delete_detached_run()
+            self._release_detached_owner()
+            if previous and previous.manifest and previous.manifest.job_epoch:
+                self._delete_detached_jobs(previous.manifest.job_epoch)
+            return deleted
 
     def metadata(self, target: Any) -> MetadataRecord | None:
         return self._read_record(self._get_key(target))

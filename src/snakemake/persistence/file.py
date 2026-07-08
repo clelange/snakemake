@@ -3,9 +3,9 @@ __copyright__ = "Copyright 2022, Johannes Köster"
 __email__ = "johannes.koester@uni-due.de"
 __license__ = "MIT"
 
+import json
 import os
 import shutil
-import json
 import stat
 from base64 import urlsafe_b64encode
 from functools import lru_cache
@@ -13,9 +13,18 @@ from itertools import count
 from pathlib import Path
 from typing import Iterable
 
-from snakemake.persistence import PersistenceBase, MetadataRecord
-from snakemake.utils import listfiles
+from pydantic import ValidationError
+from snakemake_interface_common.exceptions import WorkflowError
+
 from snakemake.logging import logger
+from snakemake.persistence import (
+    DetachedJobRecord,
+    DetachedRunRecord,
+    MetadataRecord,
+    PersistenceBase,
+)
+from snakemake.persistence.detached import publish_json, sync_directory
+from snakemake.utils import listfiles
 
 
 class FilePersistence(PersistenceBase):
@@ -43,6 +52,7 @@ class FilePersistence(PersistenceBase):
 
         self._metadata_path = os.path.join(self.path, "metadata")
         self._incomplete_path = os.path.join(self.path, "incomplete")
+        self._detached_run_path = self.path / "detached-run.json"
 
         migration_indicator = Path(
             os.path.join(self._incomplete_path, "migration_underway")
@@ -229,6 +239,84 @@ class FilePersistence(PersistenceBase):
             if "external_jobid" in rec and rec["external_jobid"] is not None:
                 jobids.add(rec["external_jobid"])
         return jobids
+
+    def _read_detached_run(self) -> DetachedRunRecord | None:
+        try:
+            with open(self._detached_run_path, "r") as f:
+                rec = json.load(f)
+            return DetachedRunRecord.model_validate(rec)
+        except FileNotFoundError:
+            return None
+        except (json.JSONDecodeError, ValidationError) as e:
+            raise WorkflowError(
+                f"Detached-run record {self._detached_run_path} is corrupted. "
+                "Remove it only after verifying that no detached jobs are still "
+                "running."
+            ) from e
+
+    def _create_detached_run(self, record: DetachedRunRecord) -> None:
+        self._write_detached_run_file(record, replace=False)
+
+    def _write_detached_run(self, record: DetachedRunRecord) -> None:
+        self._write_detached_run_file(record, replace=True)
+
+    def _write_detached_run_file(
+        self, record: DetachedRunRecord, *, replace: bool
+    ) -> None:
+        try:
+            publish_json(
+                self._detached_run_path, record.model_dump(mode="json"), replace=replace
+            )
+        except FileExistsError as e:
+            raise WorkflowError(
+                "A detached Snakemake execution is already registered for this "
+                "workflow directory."
+            ) from e
+
+    def _delete_detached_run(self) -> bool:
+        try:
+            os.remove(self._detached_run_path)
+            sync_directory(self.path)
+            return True
+        except FileNotFoundError:
+            return False
+
+    def _job_directory(self, epoch):
+        return self.path / f"detached-jobs-{epoch}"
+
+    def _read_detached_jobs(self, epoch):
+        try:
+            paths = sorted(self._job_directory(epoch).iterdir())
+        except FileNotFoundError:
+            return
+        for path in paths:
+            if path.suffix != ".json":
+                continue
+            try:
+                yield DetachedJobRecord.model_validate_json(path.read_bytes())
+            except FileNotFoundError:
+                # A checkpoint can retire this epoch while another controller reads.
+                continue
+            except ValidationError as e:
+                raise WorkflowError(f"Corrupted detached job record {path}.") from e
+
+    def _write_detached_jobs(self, epoch, jobs):
+        directory = self._job_directory(epoch)
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            sync_directory(self.path)
+        for job in jobs:
+            publish_json(
+                directory / f"{job.storage_key}.json", job.model_dump(mode="json")
+            )
+
+    def _delete_detached_jobs(self, epoch):
+        directory = self._job_directory(epoch)
+        if directory.exists():
+            shutil.rmtree(directory)
 
     def _read_locks(self) -> Iterable[tuple[str, str]]:
         for lock_type in ["input", "output"]:
