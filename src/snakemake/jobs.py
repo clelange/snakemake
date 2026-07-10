@@ -490,6 +490,7 @@ class Job(
     def attempt(self, attempt):
         # reset resources
         self._resources = None
+        self._scheduler_resources = None
         self._attempt = attempt
 
     @property
@@ -1096,7 +1097,12 @@ class Job(
         )
 
     def register(self, external_jobid: Optional[str] = None):
-        self.dag.workflow.persistence.started(self, external_jobid)
+        workflow = self.dag.workflow
+        if external_jobid is not None and (
+            workflow.execution_settings.detach or workflow.execution_settings.attach
+        ):
+            workflow.scheduler.record_detached_submission(self, external_jobid)
+        workflow.persistence.started(self, external_jobid)
 
     def get_wait_for_files(self, skip_input_files: bool = False):
         wait_for_files = []
@@ -1708,6 +1714,7 @@ class GroupJob(AbstractJob, GroupJobExecutorInterface, GroupJobSchedulerInterfac
     def attempt(self, attempt):
         # reset resources
         self._resources = None
+        self._scheduler_resources = None
         for job in self.jobs:
             job.attempt = attempt
         self._attempt = attempt

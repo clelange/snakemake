@@ -29,9 +29,12 @@ from snakemake_interface_scheduler_plugins.base import SchedulerBase
 from snakemake_interface_scheduler_plugins.registry import SchedulerPluginRegistry
 
 from snakemake.exceptions import RuleException, WorkflowError, print_exception
+from snakemake.executors.detach import supports_detach_attach
 from snakemake.logging import logger
+from snakemake.persistence import DetachedJobRecord, DetachedRunRecord
 from snakemake.scheduling.greedy import SchedulerSettings as GreedySchedulerSettings
 
+from snakemake_interface_executor_plugins.executors.base import SubmittedJobInfo
 from snakemake.settings.enums import Quietness
 from snakemake.settings.types import MaxJobsPerTimespan, SharedFSUsage
 
@@ -55,6 +58,10 @@ _ERROR_MSG_ISSUE_823 = (
 )
 
 
+class AttachSetupError(WorkflowError):
+    pass
+
+
 class ScheduleResult(Enum):
     SUCCESS = "success"
     FAILED = "failed"
@@ -76,6 +83,9 @@ class JobScheduler(JobSchedulerExecutorInterface):
         executor_plugin: ExecutorPlugin,
         scheduler: SchedulerBase,
         greedy_scheduler_settings: GreedySchedulerSettings,
+        *,
+        detached_run: DetachedRunRecord | None = None,
+        jobs_to_attach: dict[AbstractJob, DetachedJobRecord] | None = None,
     ):
         """Create a new instance of KnapsackJobScheduler."""
         self.workflow = workflow
@@ -91,6 +101,10 @@ class JobScheduler(JobSchedulerExecutorInterface):
         self.subsample = self.workflow.scheduling_settings.subsample
         self._tofinish = []
         self._toerror = []
+        self._detached_run = detached_run
+        self._jobs_to_attach = jobs_to_attach or {}
+        self._owned_jobs = dict(self._jobs_to_attach)
+        self._submitting_owned_jobs = {}
         self._validated_jobs = set()
         self.handle_job_success = True
         self.update_resources = True
@@ -162,6 +176,15 @@ class JobScheduler(JobSchedulerExecutorInterface):
                     self.workflow,
                     logger,
                 )
+            )
+
+        if (
+            self.workflow.execution_settings.detach
+            or self.workflow.execution_settings.attach
+        ) and not supports_detach_attach(self._executor):
+            raise WorkflowError(
+                f"Executor {self.workflow.executor_plugin.name!r} does not support "
+                "experimental detach/attach."
             )
 
         self._greedy_scheduler = (
@@ -237,6 +260,25 @@ class JobScheduler(JobSchedulerExecutorInterface):
 
     def schedule(self) -> ScheduleResult:
         """Schedule jobs that are ready, maximizing cpu usage."""
+        # Setup attaches to existing remote work. Only the scheduling loop owns
+        # cancellation, including when releasing a partial monitor setup fails.
+        if self.workflow.execution_settings.attach:
+            try:
+                self._attach_incomplete_jobs()
+            except (Exception, KeyboardInterrupt, SystemExit) as e:
+                try:
+                    self._executor.detach()
+                except (Exception, KeyboardInterrupt, SystemExit) as rollback_error:
+                    raise AttachSetupError(
+                        f"Failed to attach all persisted external jobs: {e}. "
+                        f"Releasing the monitor also failed: {rollback_error}. "
+                        "Existing jobs were left running. Retry --attach."
+                    ) from rollback_error
+                raise AttachSetupError(
+                    "Failed to attach all persisted external jobs. Existing "
+                    "jobs were left running and can be attached again."
+                ) from e
+
         try:
             while True:
                 if self.workflow.dag.queue_input_jobs:
@@ -251,6 +293,8 @@ class JobScheduler(JobSchedulerExecutorInterface):
                     self._finish_jobs()
                     self._error_jobs()
                     needrun = set(self.open_jobs)
+                    if self.workflow.execution_settings.detach:
+                        needrun = {job for job in needrun if not job.is_local}
                     running = list(self.running)
                     errors = self._errors
                     executor_error = self._executor_error
@@ -403,7 +447,25 @@ class JobScheduler(JobSchedulerExecutorInterface):
                                     jobs=runjobs, also_missing_internal=True
                                 )
                             )
+                        if self._detached_run is not None:
+                            self._reserve_detached_submissions(runjobs)
                         self.run(runjobs)
+
+                        if self.workflow.execution_settings.detach:
+                            if any(
+                                not self._owned_jobs[job].external_jobid
+                                for job in runjobs
+                            ):
+                                raise WorkflowError(
+                                    "Cannot detach because the executor did not "
+                                    "persist external job IDs for all submitted jobs."
+                                )
+                            self._executor.detach()
+                            logger.info(
+                                "Detached Snakemake execution. Submitted jobs will "
+                                "continue running."
+                            )
+                            return ScheduleResult.DETACHED
 
                 if not self.dryrun:
                     if self._run_performed is None or self._run_performed:
@@ -428,6 +490,78 @@ class JobScheduler(JobSchedulerExecutorInterface):
             # as well, so that no unmanaged jobs remain.
             self._executor.cancel()
             raise e
+
+    def _reserve_detached_submissions(self, jobs: Sequence[AbstractJob]) -> None:
+        """Record ownership before calling out to the executor."""
+        reserved = {}
+        changed = []
+        for job in jobs:
+            record = self._owned_jobs.get(job)
+            if record is None:
+                record = self.workflow.persistence.describe_detached_job(job)
+                if not record.outputs and self.workflow.execution_settings.detach:
+                    raise WorkflowError("Cannot detach a job without declared outputs.")
+                self._detached_run.manifest.jobs.append(record)
+                self._owned_jobs[job] = record
+            # If an attached job is retried, the old external ID is no longer current.
+            record.external_jobid = None
+            record.attempt = job.attempt
+            record.provenance = self.workflow.persistence.detached_job_provenance(job)
+            changed.append(record)
+            for member in job.jobs if job.is_group() else (job,):
+                reserved[member] = record
+        if changed:
+            self.workflow.persistence.save_detached_jobs(self._detached_run, changed)
+        self._submitting_owned_jobs = reserved
+
+    def record_detached_submission(self, job: AbstractJob, external_jobid: str) -> None:
+        with self._lock:
+            if (record := self._submitting_owned_jobs.get(job)) is None:
+                return
+            if record.external_jobid is None:
+                update = record.model_copy(update={"external_jobid": external_jobid})
+                try:
+                    self.workflow.persistence.save_detached_jobs(
+                        self._detached_run, [update]
+                    )
+                except OSError as e:
+                    # RealExecutor treats I/O errors from ordinary start markers as
+                    # best effort. A detached controller requires a durable job ID.
+                    raise WorkflowError(
+                        f"Failed to persist external job ID {external_jobid!r}."
+                    ) from e
+                record.external_jobid = external_jobid
+            elif record.external_jobid != external_jobid:
+                raise WorkflowError(
+                    "A detached job was registered with multiple external IDs."
+                )
+
+    @property
+    def has_running_detached_jobs(self) -> bool:
+        return not self.running.isdisjoint(self._owned_jobs)
+
+    def _attach_incomplete_jobs(self) -> None:
+        if not self._jobs_to_attach:
+            return
+
+        jobs = set(self._jobs_to_attach)
+        with self._lock:
+            for job, record in self._jobs_to_attach.items():
+                if record.attempt is not None:
+                    job.attempt = record.attempt
+            self.running.update(jobs)
+            self.workflow.dag.register_running(jobs)
+            self.update_available_resources(jobs)
+
+        for job, record in self._jobs_to_attach.items():
+            logger.info(
+                "Attaching to job {} with external jobid '{}'.".format(
+                    job.jobid, record.external_jobid
+                )
+            )
+            self._executor.attach_job(
+                SubmittedJobInfo(job=job, external_jobid=record.external_jobid)
+            )
 
     def _schedule_reevalutation(self, reason: str, delay: float) -> None:
         """Wake up the scheduler after the given delay.
@@ -535,6 +669,11 @@ class JobScheduler(JobSchedulerExecutorInterface):
                     job,
                     update_checkpoint_dependencies=self.update_checkpoint_dependencies,
                 )
+                if (record := self._owned_jobs.get(job)) is not None:
+                    record.postprocessed = True
+                    self.workflow.persistence.save_detached_jobs(
+                        self._detached_run, [record]
+                    )
 
         self.workflow.async_run(postprocess())
         self._tofinish.clear()

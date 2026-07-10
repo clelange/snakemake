@@ -21,6 +21,7 @@ import json
 from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 import uuid
 from collections import Counter, defaultdict, deque, namedtuple
+from contextlib import ExitStack
 from functools import partial
 from itertools import chain, filterfalse, groupby
 from operator import attrgetter
@@ -54,6 +55,7 @@ from snakemake.exceptions import (
     ImproperOutputException,
     IncompleteFilesException,
     InputFunctionException,
+    LockException,
     MissingInputException,
     MissingOutputException,
     MissingRuleException,
@@ -85,6 +87,7 @@ from snakemake.jobs import (
 from snakemake.settings.types import SharedFSUsage
 from snakemake.logging import logger
 from snakemake.output_index import OutputIndex
+from snakemake.persistence import DetachedJobRecord, DetachedRunManifest
 from snakemake.sourcecache import LocalSourceFile, SourceFile
 from snakemake.settings.enums import ChangeType
 
@@ -231,7 +234,9 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
     def batch(self):
         return self.workflow.dag_settings.batch
 
-    async def init(self, progress=False):
+    async def init(
+        self, progress=False, *, detached_manifest: DetachedRunManifest | None = None
+    ):
         """Initialise the DAG."""
         if self.workflow.dag_settings.trust_io_cache:
             # The user declares that we can trust the iocache,
@@ -273,7 +278,11 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
 
         self.cleanup()
 
-        await self.check_incomplete()
+        if detached_manifest is not None:
+            self._restore_detached_progress(detached_manifest)
+        await self.check_incomplete(
+            detached_manifest.owned_output_keys if detached_manifest else None
+        )
 
         self.workflow.software_deployment_manager.collect_envs(self.jobs)
 
@@ -521,11 +530,16 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         """Update the OutputIndex."""
         self.output_index = OutputIndex(self.rules)
 
-    async def check_incomplete(self):
+    async def check_incomplete(self, detached_outputs: set[str] | None = None):
         """Check if any output files are incomplete. This is done by looking up
         markers in the persistence module."""
         if not self.ignore_incomplete:
             incomplete_files = await self.incomplete_files()
+            if detached_outputs:
+                get_key = self.workflow.persistence.detached_output_key
+                incomplete_files = [
+                    f for f in incomplete_files if get_key(f) not in detached_outputs
+                ]
             if any(incomplete_files):
                 if self.workflow.dag_settings.force_incomplete:
                     self.forcefiles.update(incomplete_files)
@@ -536,13 +550,21 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         """Return the external jobid of the job if it is marked as incomplete.
 
         Returns None, if job is not incomplete, or if no external jobid has been
-        registered or if force_incomplete is True.
+        registered or if force_incomplete is enabled so that the job is resubmitted.
         """
         if self.workflow.dag_settings.force_incomplete:
             return None
-        jobids = self.workflow.persistence.external_jobids(job)
+        if job.is_group():
+            jobids = set(
+                chain.from_iterable(
+                    self.workflow.persistence.external_jobids(member)
+                    for member in job.jobs
+                )
+            )
+        else:
+            jobids = set(self.workflow.persistence.external_jobids(job))
         if len(jobids) == 1:
-            return jobids[0]
+            return next(iter(jobids))
         elif len(jobids) > 1:
             raise WorkflowError(
                 "Multiple different external jobids registered "
@@ -635,6 +657,126 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                 ]
             )
         return incomplete
+
+    def _restore_detached_progress(self, manifest: DetachedRunManifest) -> None:
+        """Rebuild attempt-dependent resources and apply forcing once per session."""
+        if not manifest.jobs:
+            return
+        by_uuid = {job.uuid(): job for job in self.jobs}
+        persistence = self.workflow.persistence
+        pending_outputs = manifest.owned_output_keys
+        for record in manifest.jobs:
+            members = [by_uuid[uid] for uid in record.members if uid in by_uuid]
+            if not members:
+                continue
+            if not record.postprocessed:
+                # Workers may have finished and cleared their incomplete markers.
+                self.forcefiles.update(
+                    f
+                    for job in members
+                    for f in job.output
+                    if persistence.detached_output_key(f) in pending_outputs
+                )
+                if record.attempt is not None:
+                    for job in members:
+                        job.attempt = record.attempt
+                continue
+            outputs = {f for job in members for f in job.output}
+            keys = {persistence.detached_output_key(f) for f in outputs}
+            if record.inputs is None and keys != set(record.outputs):
+                keys = {persistence.legacy_detached_output_key(f) for f in outputs}
+            if len(members) != len(record.members) or keys != set(record.outputs):
+                raise WorkflowError(
+                    "A postprocessed detached job has changed in the current DAG."
+                )
+            self.omitforce.update(members)
+            self.forcefiles.difference_update(outputs)
+            if not outputs:
+                # An outputless target otherwise runs on every invocation.
+                self._finished.update(members)
+
+    def detached_jobs(
+        self, manifest: DetachedRunManifest
+    ) -> dict[AbstractJob, DetachedJobRecord]:
+        """Match every pending detached job to a complete execution unit in this DAG."""
+        pending = {
+            record.identity: record
+            for record in manifest.jobs
+            if not record.postprocessed
+        }
+        has_legacy_jobs = any(job.inputs is None for job in pending.values())
+        matched = {}
+        for unit in self.get_jobs_or_groups(self.needrun_jobs()):
+            members = unit.jobs if unit.is_group() else (unit,)
+            description = self.workflow.persistence.describe_detached_job(unit)
+            record = pending.pop(description.identity, None)
+            if record is None and has_legacy_jobs:
+                old_outputs = {
+                    self.workflow.persistence.legacy_detached_output_key(f)
+                    for member in members
+                    for f in member.output
+                }
+                record = pending.pop(
+                    (tuple(description.members), tuple(sorted(old_outputs))), None
+                )
+            if record and (
+                (record.inputs is not None and record.inputs != description.inputs)
+                or (
+                    record.input_symlinks is not None
+                    and record.input_symlinks != description.input_symlinks
+                )
+            ):
+                raise WorkflowError(
+                    f"Detached job {unit.jobid} has different inputs in the current DAG."
+                )
+            marker_id = self.incomplete_external_jobid(unit)
+            if record is None:
+                if marker_id is not None:
+                    raise WorkflowError(
+                        f"Job {unit.jobid} has persisted external job ID {marker_id!r} "
+                        "outside this detached session. Resolve that incomplete job "
+                        "before attaching."
+                    )
+                continue
+            if unit.is_local:
+                raise WorkflowError(f"Detached job {unit.jobid} is now a local job.")
+            if unit not in self.ready_jobs:
+                raise WorkflowError(
+                    f"Cannot adopt detached job {unit.jobid}: it is no longer ready "
+                    "in the current DAG. Check its upstream dependencies before attaching."
+                )
+            if record.provenance is not None:
+                unit.reset_params_and_resources()
+                if (
+                    record.provenance
+                    != self.workflow.persistence.detached_job_provenance(unit)
+                ):
+                    raise WorkflowError(
+                        f"Detached job {unit.jobid} has different provenance in the "
+                        "current workflow. Restore its submitted parameters and rule "
+                        "before attaching."
+                    )
+            if marker_id is not None and marker_id != record.external_jobid:
+                raise WorkflowError(
+                    f"Job {unit.jobid} has external job ID {marker_id!r} in metadata "
+                    f"and {record.external_jobid!r} in the detached session."
+                )
+            matched[unit] = record
+
+        if pending:
+            missing = sorted(
+                {
+                    out
+                    for record in pending.values()
+                    for out in (record.outputs or record.members)
+                }
+            )
+            raise WorkflowError(
+                "The current DAG does not contain all outstanding detached jobs. "
+                "Use the same targets and configuration that were used for --detach. "
+                f"Unmatched jobs or outputs: {', '.join(missing)}."
+            )
+        return matched
 
     @property
     def newversion_files(self):
@@ -976,18 +1118,41 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                 )
                 yield from filterfalse(partial(self.is_needed_tempfile, job), tempfiles)
 
-        for f in unneeded_files():
-            if self.workflow.dryrun:
-                logger.info(
-                    f"Would remove temporary output {fmt_iofile(f)}",
-                    extra={"quietness": Quietness.RULES},
-                )
-            else:
-                logger.info(
-                    f"Removing temporary output {fmt_iofile(f)}.",
-                    extra={"quietness": Quietness.RULES},
-                )
-                await f.remove(remove_non_empty_dir=True)
+        candidates = list(unneeded_files())
+        if not candidates:
+            return
+        with ExitStack() as locks:
+            settings = self.workflow.execution_settings
+            if self.workflow.is_main_process and not (
+                settings.attach or settings.detach
+            ):
+                if not self.workflow.dryrun:
+                    try:
+                        locks.enter_context(
+                            self.workflow.persistence.lock_detached_run()
+                        )
+                    except LockException:
+                        logger.debug(
+                            "Keeping temporary files while another controller holds "
+                            "the detached session lock."
+                        )
+                        return
+                conflicts = self.workflow.detached_path_conflicts(outputs=candidates)
+                if conflicts:
+                    key = self.workflow.persistence.detached_output_key
+                    candidates = [f for f in candidates if key(f) not in conflicts]
+            for f in candidates:
+                if self.workflow.dryrun:
+                    logger.info(
+                        f"Would remove temporary output {fmt_iofile(f)}",
+                        extra={"quietness": Quietness.RULES},
+                    )
+                else:
+                    logger.info(
+                        f"Removing temporary output {fmt_iofile(f)}.",
+                        extra={"quietness": Quietness.RULES},
+                    )
+                    await f.remove(remove_non_empty_dir=True)
 
     async def handle_log(self, job):
         for f in job.log:
@@ -1883,9 +2048,9 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         )
         return potential_new_ready_jobs
 
-    def get_jobs_or_groups(self):
+    def get_jobs_or_groups(self, jobs: Iterable[Job] | None = None):
         visited_groups = set()
-        for job in self.jobs:
+        for job in self.jobs if jobs is None else jobs:
             if job.group is None:
                 yield job
             else:
@@ -1906,12 +2071,18 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         self.cleanup()
         self.update_jobids()
         if update_needrun:
+            self.workflow.check_detached_access(
+                inputs=(f for job in self.jobs for f in chain(job.input, job.output))
+            )
             # cleanup local storage copies of files that will be created by jobs
             # this is important to ensure that there are no outdated local copies
             # that misguide e.g. params functions.
             await self.sanitize_local_storage_copies()
             self.workflow.software_deployment_manager.collect_envs(self.jobs)
             await self.update_needrun()
+            self.workflow.check_detached_access(
+                outputs=self.workflow.persistence.all_outputfiles()
+            )
         self.update_priority()
         self.handle_pipes_and_services()
         self.handle_update_flags()
@@ -2151,7 +2322,9 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
     def has_unfinished_queue_input_jobs(self):
         return any(job.has_unfinished_queue_input() for job in self.queue_input_jobs)
 
-    async def update_checkpoint_dependencies(self, jobs=None):
+    async def update_checkpoint_dependencies(
+        self, jobs=None, *, detached_manifest=None
+    ):
         """Update dependencies of checkpoints."""
 
         async def is_output_present(job):
@@ -2215,6 +2388,12 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                     # there is at least one dep that is a new potentially
                     # unfinished checkpoint target
                     candidate_job_queue[updated_job].update(posterior_checkpoint_deps)
+
+            if detached_manifest is not None:
+                # Replacing checkpoint-dependent jobs can introduce submitted jobs
+                # that were invisible during init. Restore them before update_needrun.
+                self._restore_detached_progress(detached_manifest)
+                await self.check_incomplete(detached_manifest.owned_output_keys)
 
             job_queue = defaultdict(set)
             if candidate_job_queue:
@@ -3100,6 +3279,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
 
     async def clean(self, only_temp=False, dryrun=False):
         """Removes files generated by the workflow."""
+        candidates = []
         for job in self.jobs:
             for f in job.output:
                 if not only_temp or is_flagged(f, "temp"):
@@ -3111,11 +3291,16 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                                 f"Skipping write-protected file {fmt_iofile(f)}."
                             )
                         else:
-                            msg = "Deleting {}" if not dryrun else "Would delete {}"
-                            logger.info(msg.format(f))
-                            if not dryrun:
-                                # Remove non-empty dirs if flagged as temp()
-                                await f.remove(remove_non_empty_dir=only_temp)
+                            candidates.append(f)
+
+        if not dryrun:
+            self.workflow.require_detached_paths_available(outputs=candidates)
+        for f in candidates:
+            msg = "Deleting {}" if not dryrun else "Would delete {}"
+            logger.info(msg.format(f))
+            if not dryrun:
+                # Remove non-empty dirs if flagged as temp()
+                await f.remove(remove_non_empty_dir=only_temp)
 
     def list_untracked(self):
         """List files in the workdir that are not in the dag."""

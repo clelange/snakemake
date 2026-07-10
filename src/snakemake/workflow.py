@@ -15,8 +15,10 @@ import platform
 import dis
 import linecache
 import threading
-from collections import OrderedDict, namedtuple
+import uuid
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, nullcontext
 from itertools import filterfalse, chain
 from functools import partial
 import copy
@@ -89,7 +91,10 @@ from snakemake.exceptions import (
     WorkflowError,
 )
 from snakemake.dag import DAG, ChangeType
-from snakemake.scheduling.job_scheduler import JobScheduler, ScheduleResult
+from snakemake.scheduling.job_scheduler import (
+    JobScheduler,
+    ScheduleResult,
+)
 from snakemake.parser import parse
 import snakemake.io
 from snakemake.io import (
@@ -115,7 +120,14 @@ from snakemake.io import (
     sourcecache_entry,
 )
 
-from snakemake.persistence import PersistenceBase
+from snakemake.persistence.detached import input_symlink_targets, overlapping_paths
+from snakemake.persistence import (
+    DetachedRunManifest,
+    DetachedRunRecord,
+    DetachedRunState,
+    PersistenceBase,
+    SourceArchiveInfo,
+)
 from snakemake.utils import update_config
 from snakemake.script import script
 from snakemake.notebook import notebook
@@ -154,8 +166,6 @@ from snakemake import caching, sourcecache
 import snakemake.ioutils
 import snakemake.ioflags
 from snakemake.jobs import jobs_to_rulenames
-
-SourceArchiveInfo = namedtuple("SourceArchiveInfo", ("query", "checksum"))
 
 
 @dataclass
@@ -207,7 +217,7 @@ class Workflow(WorkflowExecutorInterface):
         self.included_stack: list[SourceFile] = []
         self._persistence: Optional[PersistenceBase] = None
         self._dag: Optional[DAG] = None
-        self._onsuccess = lambda log: None
+        self._onsuccess = None
         self._onerror = lambda log: None
         self._onstart = lambda log: None
         self._rulecount = 0
@@ -286,7 +296,6 @@ class Workflow(WorkflowExecutorInterface):
         import sys
         import getpass
         from snakemake import __version__
-        import uuid
         import json
         import hashlib
 
@@ -391,15 +400,16 @@ class Workflow(WorkflowExecutorInterface):
         )
         return self._source_archive
 
-    def cleanup_source_archive(self):
-        """cleanup source archive form remote storage"""
+    def cleanup_source_archive(self, *, missing_ok=False):
+        """Remove this run's source archive from remote storage."""
         if self._source_archive is not None:
             obj = self.storage_registry.default_storage_provider.object(
                 self._source_archive.query
             )
-            self.async_run(obj.managed_remove())
+            if not missing_ok or self.async_run(obj.managed_exists()):
+                self.async_run(obj.managed_remove())
 
-    def upload_sources(self):
+    def upload_sources(self, run_id: str | None = None):
         assert self.storage_settings is not None
         with tempfile.NamedTemporaryFile(suffix="snakemake-sources.tar.xz") as tf:
             self.write_source_archive(Path(tf.name))
@@ -407,10 +417,13 @@ class Workflow(WorkflowExecutorInterface):
             with open(tf.name, "rb") as f:
                 checksum = hashlib.file_digest(f, "sha256").hexdigest()
 
-            prefix = self.storage_settings.default_storage_prefix
+            prefix = self.storage_settings.default_storage_prefix or ""
             if prefix and not prefix.endswith("/"):
                 prefix = f"{prefix}/"
-            query = f"{prefix}snakemake-workflow-sources.{checksum}.tar.xz"
+            # The controller owns this object until its last worker is done.
+            query = (
+                f"{prefix}snakemake-workflow-sources.{run_id or uuid.uuid4()}.tar.xz"
+            )
 
             self._source_archive = SourceArchiveInfo(query, checksum)
 
@@ -1024,9 +1037,10 @@ class Workflow(WorkflowExecutorInterface):
 
     def delete_output(self, only_temp: bool = False, dryrun: bool = False):
         self._prepare_dag(forceall=False, ignore_incomplete=False, lock_warn_only=True)
-        self._build_dag()
-
-        self.async_run(self.dag.clean(only_temp=only_temp, dryrun=dryrun))
+        # Keep the preflight and all removals in the same session-lock interval.
+        with nullcontext() if dryrun else self.persistence.lock_detached_run():
+            self._build_dag()
+            self.async_run(self.dag.clean(only_temp=only_temp, dryrun=dryrun))
 
     def list_untracked(self):
         self._prepare_dag(forceall=False, ignore_incomplete=False, lock_warn_only=True)
@@ -1252,12 +1266,96 @@ class Workflow(WorkflowExecutorInterface):
             rulegraph = simple_rulegraph()
             logger.info(None, extra=dict(event=LogEvent.RULEGRAPH, rulegraph=rulegraph))
 
-    def _build_dag(self):
+    def _build_dag(self, *, detached_manifest: DetachedRunManifest | None = None):
         logger.info("Building DAG of jobs...")
-        self.async_run(self.dag.init())
-        self.async_run(self.dag.update_checkpoint_dependencies())
+        self.async_run(self.dag.init(detached_manifest=detached_manifest))
+        self.async_run(
+            self.dag.update_checkpoint_dependencies(detached_manifest=detached_manifest)
+        )
 
         self.log_rulegraph()
+
+    def _load_detached_run(self, executor: str) -> DetachedRunRecord:
+        run = self.persistence.detached_run()
+        if run is None:
+            raise WorkflowError(
+                "No detached Snakemake execution is registered for this workflow directory."
+            )
+        if run.state is DetachedRunState.FAILED:
+            detail = f": {run.message}" if run.message else "."
+            raise WorkflowError(
+                "Detached Snakemake execution has already failed" + detail
+            )
+        if run.executor != executor:
+            raise WorkflowError(
+                "Detached Snakemake execution was created with executor "
+                f"{run.executor!r}, but current executor is {executor!r}."
+            )
+        manifest = self._require_detached_run_manifest(run)
+        unknown = [
+            out
+            for job in manifest.jobs
+            if not job.postprocessed and job.external_jobid is None
+            for out in (job.outputs or job.members)
+        ]
+        if unknown:
+            raise WorkflowError(
+                "An interrupted controller reserved jobs without recording their external "
+                "job IDs. Verify the status of these jobs with the executor before "
+                "clearing the detached-run record. "
+                f"Unconfirmed jobs or outputs: {', '.join(sorted(unknown))}."
+            )
+        return run
+
+    @staticmethod
+    def _require_detached_run_manifest(run: DetachedRunRecord) -> DetachedRunManifest:
+        if run.manifest is None:
+            raise WorkflowError(
+                "This detached-run record predates job ownership tracking. Verify with "
+                "the executor that its jobs have stopped before clearing the record."
+            )
+        return run.manifest
+
+    def check_detached_access(self, *, inputs=(), outputs=()):
+        settings = self.execution_settings
+        if (
+            settings is None
+            or settings.attach
+            or settings.detach
+            or not self.is_main_process
+            or self.dryrun
+        ):
+            return
+        self.require_detached_paths_available(inputs=inputs, outputs=outputs)
+
+    def require_detached_paths_available(self, *, inputs=(), outputs=()):
+        conflicts = self.detached_path_conflicts(inputs=inputs, outputs=outputs)
+        if conflicts:
+            raise WorkflowError(
+                "The workflow would access paths owned by a detached execution. "
+                "Use --attach with the original targets and configuration. "
+                f"Conflicting paths: {', '.join(sorted(conflicts))}."
+            )
+
+    def detached_path_conflicts(self, *, inputs=(), outputs=()) -> set[str]:
+        run = self.persistence.detached_run()
+        if run is None or not run.active:
+            return set()
+        manifest = self._require_detached_run_manifest(run)
+        key = self.persistence.detached_output_key
+        writes = {key(f) for f in outputs}
+        if writes and any(
+            job.inputs is None and not job.postprocessed for job in manifest.jobs
+        ):
+            raise WorkflowError(
+                "This detached execution predates input ownership tracking. "
+                "Use --attach before running another writer in this workflow directory."
+            )
+        reads = {key(f) for f in inputs}
+        reads.update(input_symlink_targets(reads).values())
+        return overlapping_paths(manifest.owned_input_keys, writes) | overlapping_paths(
+            manifest.owned_output_keys, writes | reads
+        )
 
     def execute(
         self,
@@ -1315,9 +1413,42 @@ class Workflow(WorkflowExecutorInterface):
         if self.exec_mode in [ExecMode.SUBPROCESS, ExecMode.REMOTE]:
             self.persistence.deactivate_cache()
 
-        self._build_dag()
+        attach = self.execution_settings.attach
+        detach = self.execution_settings.detach
+        with ExitStack() as locks:
+            if attach or detach:
+                locks.enter_context(self.persistence.lock_detached_run())
+            elif self.is_main_process and not self.dryrun:
+                locks.enter_context(self.persistence.register_workflow_backend())
+            detached_run = (
+                self._load_detached_run(executor_plugin.name) if attach else None
+            )
+            manifest = detached_run.manifest if detached_run else None
+            if manifest and (manifest.completed or manifest.success_hook_started):
+                if not manifest.completed:
+                    if not self.execution_settings.no_hooks:
+                        raise WorkflowError(
+                            "The previous controller may have run the onsuccess hook. "
+                            "Verify its effects, then use --attach --no-hooks to finish."
+                        )
+                    manifest.completed = True
+                    self.persistence.save_detached_run(detached_run)
+                self.persistence.delete_detached_run()
+                logger.info("Cleared the completed detached execution.")
+                return
+            self._build_dag(detached_manifest=manifest)
+            locks.enter_context(self.persistence.lock())
+            if manifest and manifest.jobs_finished:
+                self._finish_execution(
+                    ScheduleResult.SUCCESS, detached_run=detached_run
+                )
+                return
+            if not attach:
+                self.check_detached_access(
+                    inputs=self.persistence.all_inputfiles(),
+                    outputs=self.persistence.all_outputfiles(),
+                )
 
-        with self.persistence.lock():
             self.async_run(
                 self.dag.postprocess(update_needrun=False, check_initial=True)
             )
@@ -1350,7 +1481,25 @@ class Workflow(WorkflowExecutorInterface):
                 self.software_deployment_manager.prepare_envs(self.dag.needrun_jobs())
             )
 
-            dryrun_or_touch = self.dryrun or self.touch
+            jobs_to_attach = (
+                self.dag.detached_jobs(manifest) if manifest is not None else None
+            )
+
+            if attach and manifest.job_epoch is None:
+                self.persistence.save_detached_run(detached_run)
+
+            if detach:
+                existing = self.persistence.detached_run()
+                if existing is not None and existing.active:
+                    raise WorkflowError(
+                        "A detached Snakemake execution is already registered for "
+                        "this workflow directory."
+                    )
+                if not any(not job.is_local for job in self.dag.ready_jobs):
+                    raise WorkflowError(
+                        "No runnable non-local jobs are available to detach. Run "
+                        "without --detach until non-local work is ready."
+                    )
 
             should_deploy_sources = (
                 SharedFSUsage.SOURCES not in self.storage_settings.shared_fs_usage
@@ -1360,167 +1509,273 @@ class Workflow(WorkflowExecutorInterface):
                 and not self.dryrun
                 and len(self.dag)
             )
-            if should_deploy_sources:
-                # no shared FS, hence we have to upload the sources to the storage
-                self.upload_sources()
-
-            self.scheduler = JobScheduler(
-                self,
-                executor_plugin,
-                scheduler_plugin.scheduler(self.dag, scheduler_settings, logger),
-                greedy_scheduler_settings,
-            )
-
-            if not self.dryrun:
-                if len(self.dag):
-                    if not self.local_exec:
-                        nodes_str = (
-                            "unlimited"
-                            if self.nodes == sys.maxsize
-                            else str(self.nodes)
-                        )
-                        logger.info(
-                            f"Provided remote nodes: {nodes_str}",
-                            extra=dict(event=LogEvent.RESOURCES_INFO, nodes=self.nodes),
-                        )
-                    else:
-                        if self._cores is not None:
-                            info = (
-                                ""
-                                if self._cores > 1
-                                else " (use --cores to define parallelism)"
-                            )
-                            logger.info(
-                                f"Provided cores: {self._cores}{info}",
-                                extra=dict(
-                                    event=LogEvent.RESOURCES_INFO, cores=self._cores
-                                ),
-                            )
-                            logger.info(
-                                "Rules claiming more threads will be scaled down.",
-                                extra=dict(event=LogEvent.RESOURCES_INFO),
-                            )
-
-                    provided_resources = format_resources(self.global_resources)
-                    if provided_resources:
-                        logger.info(
-                            f"Provided resources: {provided_resources}",
-                            extra=dict(
-                                event=LogEvent.RESOURCES_INFO,
-                                provided_resources=self.global_resources,
-                            ),
-                        )
-
-                    if self.local_exec and any(rule.group for rule in self.rules):
-                        logger.info("Group jobs: inactive (local execution)")
-
-                    if self.exec_mode == ExecMode.DEFAULT:
-                        stats_msg, stats_dict = self.dag.stats()
-                        logger.info(
-                            stats_msg,
-                            extra=dict(event=LogEvent.RUN_INFO, stats=stats_dict),
-                        )
-                else:
-                    logger.info(NOTHING_TO_BE_DONE_MSG)
-                    return
-            else:
-                # the dryrun case
-                if len(self.dag):
-                    stats_msg, stats_dict = self.dag.stats()
-                    logger.info(
-                        stats_msg,
-                        extra=dict(event=LogEvent.RUN_INFO, stats=stats_dict),
-                    )
-                else:
-                    logger.info(NOTHING_TO_BE_DONE_MSG)
-                    self.log_missing_metadata_info()
-                    self.log_outdated_metadata_info()
-                    return
-                # in case of dryrun and quiet, just print above info and exit. this set is equiv to --quiet
-                if self.output_settings.quiet == {Quietness.RULES, Quietness.PROGRESS}:
-                    return
-
-            if not self.dryrun and not self.execution_settings.no_hooks:
-                self._onstart(self.logger_manager.get_logfile())
-
-            has_checkpoint_jobs = any(self.dag.checkpoint_jobs)
+            if detach:
+                detached_run = self.persistence.begin_detached_run(
+                    executor=executor_plugin.name,
+                    message="Preparing to submit non-local jobs.",
+                )
 
             schedule_result = None
+            preserve_detached_jobs = False
             try:
-                schedule_result = self.scheduler.schedule()
-            except Exception as e:
-                if self.dryrun:
-                    self.log_provenance_info()
-                raise e
-            finally:
-                if (
-                    should_deploy_sources
-                    and schedule_result is not ScheduleResult.DETACHED
-                ):
-                    self.cleanup_source_archive()
+                if manifest and manifest.source_archive:
+                    self._source_archive = manifest.source_archive
+                elif should_deploy_sources:
+                    self.upload_sources(
+                        detached_run.manifest.run_id if detached_run else None
+                    )
+                    if detached_run:
+                        detached_run.manifest.source_archive = self.source_archive
+                        self.persistence.save_detached_run(detached_run)
 
-            if schedule_result is ScheduleResult.DETACHED:
-                return
+                self.scheduler = JobScheduler(
+                    self,
+                    executor_plugin,
+                    scheduler_plugin.scheduler(self.dag, scheduler_settings, logger),
+                    greedy_scheduler_settings,
+                    detached_run=detached_run,
+                    jobs_to_attach=jobs_to_attach,
+                )
 
-            if (
-                not self.remote_execution_settings.immediate_submit
-                and not self.dryrun
-                and self.exec_mode == ExecMode.DEFAULT
-            ):
-                self.dag.cleanup_workdir()
+                if not self.dryrun:
+                    if len(self.dag):
+                        if not self.local_exec:
+                            nodes_str = (
+                                "unlimited"
+                                if self.nodes == sys.maxsize
+                                else str(self.nodes)
+                            )
+                            logger.info(
+                                f"Provided remote nodes: {nodes_str}",
+                                extra=dict(
+                                    event=LogEvent.RESOURCES_INFO, nodes=self.nodes
+                                ),
+                            )
+                        else:
+                            if self._cores is not None:
+                                info = (
+                                    ""
+                                    if self._cores > 1
+                                    else " (use --cores to define parallelism)"
+                                )
+                                logger.info(
+                                    f"Provided cores: {self._cores}{info}",
+                                    extra=dict(
+                                        event=LogEvent.RESOURCES_INFO, cores=self._cores
+                                    ),
+                                )
+                                logger.info(
+                                    "Rules claiming more threads will be scaled down.",
+                                    extra=dict(event=LogEvent.RESOURCES_INFO),
+                                )
 
-            if not dryrun_or_touch:
-                self.async_run(self.dag.store_storage_outputs())
-                if not self.storage_settings.keep_storage_local:
-                    self.async_run(self.dag.cleanup_storage_objects())
+                        provided_resources = format_resources(self.global_resources)
+                        if provided_resources:
+                            logger.info(
+                                f"Provided resources: {provided_resources}",
+                                extra=dict(
+                                    event=LogEvent.RESOURCES_INFO,
+                                    provided_resources=self.global_resources,
+                                ),
+                            )
 
-            if schedule_result is ScheduleResult.SUCCESS:
-                if self.dryrun:
+                        if self.local_exec and any(rule.group for rule in self.rules):
+                            logger.info("Group jobs: inactive (local execution)")
+
+                        if self.exec_mode == ExecMode.DEFAULT:
+                            stats_msg, stats_dict = self.dag.stats()
+                            logger.info(
+                                stats_msg,
+                                extra=dict(event=LogEvent.RUN_INFO, stats=stats_dict),
+                            )
+                    else:
+                        logger.info(NOTHING_TO_BE_DONE_MSG)
+                        if not self.execution_settings.attach:
+                            return
+                else:
+                    # the dryrun case
                     if len(self.dag):
                         stats_msg, stats_dict = self.dag.stats()
                         logger.info(
                             stats_msg,
                             extra=dict(event=LogEvent.RUN_INFO, stats=stats_dict),
                         )
-                        self.dag.print_reasons()
-                        self.log_provenance_info()
+                    else:
+                        logger.info(NOTHING_TO_BE_DONE_MSG)
+                        self.log_missing_metadata_info()
+                        self.log_outdated_metadata_info()
+                        return
+                    # in case of dryrun and quiet, just print above info and exit. this set is equiv to --quiet
+                    if self.output_settings.quiet == {
+                        Quietness.RULES,
+                        Quietness.PROGRESS,
+                    }:
+                        return
 
-                    logger.info(
-                        "This was a dry-run (flag -n). The order of jobs "
-                        "does not reflect the order of execution."
-                    )
-                    if has_checkpoint_jobs:
-                        logger.info(
-                            "The run involves checkpoint jobs, "
-                            "which will result in alteration of the DAG of "
-                            "jobs (e.g. adding more jobs) after their completion."
-                        )
-                else:
-                    if (
-                        self.deployment_settings.cleanup_cache_after_run
-                        and not self.remote_execution_settings.immediate_submit
-                    ):
-                        logger.info("Cleaning up software asset cache after run...")
-                        self.async_run(
-                            self.software_deployment_manager.cleanup_cache(
-                                self.dag.jobs
-                            )
-                        )
+                if not self.dryrun and (
+                    detached_run is None or not detached_run.manifest.started
+                ):
+                    if detached_run is not None:
+                        # Record the decision before running a hook with external effects.
+                        detached_run.manifest.started = True
+                        self.persistence.save_detached_run(detached_run)
                     if not self.execution_settings.no_hooks:
-                        self._onsuccess(self.logger_manager.get_logfile())
-                    self.logger_manager.logfile_hint()
-                    self.log_workflow_runtime()
+                        self._onstart(self.logger_manager.get_logfile())
+
+                has_checkpoint_jobs = any(self.dag.checkpoint_jobs)
+
+                schedule_result = self.scheduler.schedule()
+                if self.execution_settings.detach:
+                    if schedule_result is ScheduleResult.DETACHED:
+                        self.persistence.transition_detached_run(
+                            DetachedRunState.DETACHED,
+                            message=(
+                                f"Detached with {len(self.scheduler.running)} "
+                                "running job(s)."
+                            ),
+                            expected_state=DetachedRunState.DETACHING,
+                        )
+                    elif schedule_result is ScheduleResult.FAILED:
+                        if detached_run.manifest.jobs:
+                            preserve_detached_jobs = True
+                            self.persistence.transition_detached_run(
+                                DetachedRunState.DETACHING,
+                                message="Detach stopped with unconfirmed external jobs. Retry --attach.",
+                            )
+                        else:
+                            self.persistence.delete_detached_run()
+                elif attach and schedule_result is ScheduleResult.FAILED:
+                    if self.scheduler.has_running_detached_jobs:
+                        preserve_detached_jobs = True
+                        self.persistence.transition_detached_run(
+                            detached_run.state,
+                            message="The controller exited with outstanding external jobs. Retry --attach.",
+                        )
+                    else:
+                        self.persistence.transition_detached_run(
+                            DetachedRunState.FAILED,
+                            message="An attached external job failed.",
+                        )
+                elif attach and any(not job.postprocessed for job in manifest.jobs):
+                    raise WorkflowError(
+                        "Scheduling finished before all detached jobs were postprocessed. "
+                        "The detached session was preserved."
+                    )
+                elif attach and schedule_result is ScheduleResult.SUCCESS:
+                    manifest.jobs_finished = True
+                    self.persistence.save_detached_run(detached_run)
+            except BaseException as e:
+                preserve_detached_jobs = detached_run is not None
+                if self.dryrun:
+                    self.log_provenance_info()
+                if self.execution_settings.detach or self.execution_settings.attach:
+                    record = self.persistence.detached_run()
+                    if record is not None and record.active:
+                        if detach and not record.manifest.jobs:
+                            # No external call was made before a successful reservation.
+                            self.persistence.delete_detached_run()
+                            preserve_detached_jobs = False
+                        else:
+                            self.persistence.transition_detached_run(
+                                record.state,
+                                message=f"Controller exited with error: {e}",
+                            )
+                raise
+            finally:
+                if (
+                    should_deploy_sources
+                    and not (attach and schedule_result is ScheduleResult.SUCCESS)
+                    and schedule_result is not ScheduleResult.DETACHED
+                    and not preserve_detached_jobs
+                ):
+                    self.cleanup_source_archive(missing_ok=detached_run is not None)
+
+            if schedule_result is ScheduleResult.DETACHED:
+                return
+
+            self._finish_execution(
+                schedule_result,
+                detached_run=detached_run if attach else None,
+                preserve_detached_jobs=preserve_detached_jobs,
+                has_checkpoint_jobs=has_checkpoint_jobs,
+            )
+
+    def _finish_execution(
+        self,
+        schedule_result: ScheduleResult,
+        *,
+        detached_run: DetachedRunRecord | None = None,
+        preserve_detached_jobs: bool = False,
+        has_checkpoint_jobs: bool = False,
+    ):
+        if (
+            not preserve_detached_jobs
+            and not self.remote_execution_settings.immediate_submit
+            and not self.dryrun
+            and self.exec_mode == ExecMode.DEFAULT
+        ):
+            self.dag.cleanup_workdir()
+
+        if not (self.dryrun or self.touch) and not preserve_detached_jobs:
+            self.async_run(self.dag.store_storage_outputs())
+            if not self.storage_settings.keep_storage_local:
+                self.async_run(self.dag.cleanup_storage_objects())
+
+        if schedule_result is ScheduleResult.SUCCESS:
+            if self.dryrun:
+                if len(self.dag):
+                    stats_msg, stats_dict = self.dag.stats()
+                    logger.info(
+                        stats_msg,
+                        extra=dict(event=LogEvent.RUN_INFO, stats=stats_dict),
+                    )
+                    self.dag.print_reasons()
+                    self.log_provenance_info()
+
+                logger.info(
+                    "This was a dry-run (flag -n). The order of jobs "
+                    "does not reflect the order of execution."
+                )
+                if has_checkpoint_jobs:
+                    logger.info(
+                        "The run involves checkpoint jobs, "
+                        "which will result in alteration of the DAG of "
+                        "jobs (e.g. adding more jobs) after their completion."
+                    )
             else:
-                if not self.dryrun and not self.execution_settings.no_hooks:
-                    self._onerror(self.logger_manager.get_logfile())
+                if (
+                    self.deployment_settings.cleanup_cache_after_run
+                    and not self.remote_execution_settings.immediate_submit
+                ):
+                    logger.info("Cleaning up software asset cache after run...")
+                    self.async_run(
+                        self.software_deployment_manager.cleanup_cache(self.dag.jobs)
+                    )
+                if detached_run and detached_run.manifest.source_archive:
+                    self._source_archive = detached_run.manifest.source_archive
+                    self.cleanup_source_archive(missing_ok=True)
+                if not self.execution_settings.no_hooks and self._onsuccess is not None:
+                    if detached_run:
+                        detached_run.manifest.success_hook_started = True
+                        self.persistence.save_detached_run(detached_run)
+                    self._onsuccess(self.logger_manager.get_logfile())
                 self.logger_manager.logfile_hint()
                 self.log_workflow_runtime()
-                if self.execution_settings.keep_incomplete:
-                    logger.warning(
-                        "--keep-incomplete mode is set, so incomplete output files "
-                        "and shadow directories of failed jobs are not removed."
-                    )
-                raise WorkflowError("At least one job did not complete successfully.")
+                if detached_run:
+                    detached_run.manifest.completed = True
+                    self.persistence.save_detached_run(detached_run)
+                    self.persistence.delete_detached_run()
+        else:
+            if not self.dryrun and not self.execution_settings.no_hooks:
+                self._onerror(self.logger_manager.get_logfile())
+            self.logger_manager.logfile_hint()
+            self.log_workflow_runtime()
+            if self.execution_settings.keep_incomplete:
+                logger.warning(
+                    "--keep-incomplete mode is set, so incomplete output files "
+                    "and shadow directories of failed jobs are not removed."
+                )
+            raise WorkflowError("At least one job did not complete successfully.")
 
     def log_metadata_info(self, metadata_attr, description):
         jobs = [
