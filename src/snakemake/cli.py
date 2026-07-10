@@ -1047,7 +1047,7 @@ def get_argument_parser(
             "--report-after-run",
             action="store_true",
             help="After finishing the workflow, directly create the report. "
-            "It is required to provide --report.",
+            "Requires --report. For a detached run, use this option with --attach.",
         )
         group_report.add_argument(
             "--report-stylesheet",
@@ -1389,6 +1389,20 @@ def get_argument_parser(
             "--ii",
             action="store_true",
             help="Do not check for incomplete output files.",
+        )
+        group_detach_attach = group_behavior.add_mutually_exclusive_group()
+        group_detach_attach.add_argument(
+            "--detach",
+            action="store_true",
+            help="Experimental: submit the first batch of ready non-local jobs selected "
+            "by the scheduler and exit without cancelling them. Each selected job must "
+            "declare outputs. Resume with --attach.",
+        )
+        group_detach_attach.add_argument(
+            "--attach",
+            action="store_true",
+            help="Experimental: resume control of a previously detached non-local "
+            "workflow execution in this working directory.",
         )
         group_behavior.add_argument(
             "--max-inventory-time",
@@ -2121,8 +2135,59 @@ def create_output_settings(args, log_handler_settings) -> OutputSettings:
     return settings
 
 
+def validate_detach_attach_args(args):
+    if not (args.detach or args.attach):
+        return
+
+    mode = "--detach" if args.detach else "--attach"
+    if args.detach and args.report_after_run:
+        raise CliException(
+            "--detach cannot be combined with --report-after-run. "
+            "Request the report when completing the workflow with --attach."
+        )
+
+    # Reject standalone commands before opening the workflow or acting on its workdir.
+    standalone_commands = (
+        "deploy_sources",
+        "lint",
+        "list_target_rules",
+        "list_rules",
+        "print_compilation",
+        "containerize",
+        "export_cwl",
+        "generate_unit_tests",
+        "dag",
+        "rulegraph",
+        "filegraph",
+        "d3dag",
+        "unlock",
+        "cleanup_metadata",
+        "cleanup_software_envs",
+        "deploy_software_envs",
+        "list_software_envs",
+        "cleanup_shadow",
+        "list_changes",
+        "list_input_changes",
+        "list_params_changes",
+        "list_untracked",
+        "summary",
+        "detailed_summary",
+        "archive",
+        "delete_all_output",
+        "delete_temp_output",
+    )
+    if not args.report_after_run:
+        standalone_commands += ("report", "reporter")
+    for command in standalone_commands:
+        if getattr(args, command):
+            option = "--" + command.replace("_", "-")
+            raise CliException(f"{mode} cannot be combined with {option}.")
+
+
 def args_to_api(args, parser):
     """Convert argparse args to API calls."""
+
+    validate_detach_attach_args(args)
 
     # handle legacy executor names
     if args.executor is None:
@@ -2397,6 +2462,8 @@ def args_to_api(args, parser):
                                 edit_notebook=edit_notebook,
                                 cleanup_scripts=not args.skip_script_cleanup,
                                 queue_input_wait_time=args.queue_input_wait_time,
+                                detach=args.detach,
+                                attach=args.attach,
                             ),
                             remote_execution_settings=RemoteExecutionSettings(
                                 jobname=args.jobname,

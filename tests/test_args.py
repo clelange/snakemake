@@ -6,7 +6,7 @@ __license__ = "MIT"
 
 import pytest
 
-from snakemake.exceptions import WorkflowError
+from snakemake.exceptions import CliException, CliParserError, WorkflowError
 from snakemake.settings.types import Batch, MaxJobsPerTimespan
 
 
@@ -38,3 +38,69 @@ def test_parse_max_jobs_per_timespan(arg, max_jobs, timespan):
 def test_parse_max_jobs_per_timespan_invalid(arg):
     with pytest.raises(WorkflowError):
         MaxJobsPerTimespan.parse_choice(arg)
+
+
+@pytest.mark.parametrize(
+    ("flag", "attribute"), [("--detach", "detach"), ("--attach", "attach")]
+)
+def test_parse_detach_attach(flag, attribute):
+    from snakemake.cli import get_argument_parser
+
+    args = get_argument_parser().parse_args([flag])
+
+    assert getattr(args, attribute)
+
+
+def test_detach_attach_are_mutually_exclusive_in_cli():
+    from snakemake.cli import get_argument_parser
+
+    with pytest.raises(CliParserError, match="argument --attach"):
+        get_argument_parser().parse_args(["--detach", "--attach"])
+
+
+@pytest.mark.parametrize(
+    ("default", "override"), [("detach", "attach"), ("attach", "detach")]
+)
+def test_cli_overrides_detach_attach_profile(tmp_path, default, override):
+    from snakemake.cli import parse_args
+
+    profile = tmp_path / "profile.yaml"
+    profile.write_text(f"{default}: true\n")
+    _, args = parse_args(["--profile", str(profile), f"--{override}"])
+
+    assert getattr(args, override)
+    assert not getattr(args, default)
+
+
+@pytest.mark.parametrize(
+    ("mode", "options"),
+    [
+        ("--attach", ["--unlock"]),
+        ("--detach", ["--dag"]),
+        ("--attach", ["--list-rules"]),
+        ("--detach", ["--deploy-sources", "archive", "checksum"]),
+        ("--attach", ["--report"]),
+        ("--detach", ["--reporter", "html"]),
+    ],
+)
+def test_detach_attach_reject_standalone_commands(tmp_path, monkeypatch, mode, options):
+    from snakemake.cli import args_to_api, parse_args
+
+    monkeypatch.chdir(tmp_path)
+    parser, args = parse_args([mode, *options])
+    with pytest.raises(
+        CliException, match=f"{mode} cannot be combined with {options[0]}"
+    ):
+        args_to_api(args, parser)
+
+    assert not (tmp_path / ".snakemake").exists()
+
+
+def test_detach_attach_are_marked_experimental_in_help():
+    from snakemake.cli import get_argument_parser
+
+    help_text = get_argument_parser().format_help()
+
+    assert "--detach" in help_text
+    assert "--attach" in help_text
+    assert help_text.count("Experimental:") >= 2

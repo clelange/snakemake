@@ -21252,7 +21252,7 @@ packages:
   requires_dist:
   - platformdirs
   - immutables
-  - configargparse
+  - configargparse>=1.9.0
   - connection-pool>=0.0.3
   - docutils>=0.20,<0.23
   - gitpython>=3.1.28

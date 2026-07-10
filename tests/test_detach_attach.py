@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from snakemake import api
+from snakemake import api, cli
 from snakemake.dag import DAG
 from snakemake.persistence import DetachedRunState
 from snakemake.persistence.db import DbPersistence
@@ -266,6 +266,87 @@ def test_attach_adopts_external_job_without_resubmitting(tmp_path):
     assert FakeDetachExecutor.attached == ["external-0"]
     assert (tmp_path / "out.txt").read_text() == "completed\n"
     assert not (tmp_path / ".snakemake" / "detached-run.json").exists()
+
+
+def run_cli(*args):
+    with pytest.raises(SystemExit) as result:
+        cli.main(list(args))
+    return result.value.code
+
+
+def test_cli_attach_rejects_deletion_and_can_resume(tmp_path, monkeypatch, backend):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Snakefile").write_text("""
+rule consume:
+    input: "in.txt"
+    output: "out.txt"
+    shell: "cp {input} {output}"
+
+rule prepare:
+    output: "in.txt"
+    shell: "touch {output}"
+
+rule unrelated:
+    output: "other.txt"
+    shell: "touch {output}"
+""")
+    input_file = tmp_path / "in.txt"
+    input_file.write_text("input for the remote job\n")
+    profile = tmp_path / "profile.yaml"
+    profile.write_text(
+        f"executor: {FAKE_EXECUTOR}\njobs: 1\ndetach: true\npersistence-backend: {backend}\n"
+    )
+    args = ["--profile", str(profile)]
+    FakeDetachExecutor.reset()
+
+    with fake_executor_plugin():
+        assert run_cli(*args) == 0
+        persistence = persistence_at(tmp_path, backend)
+        assert persistence.detached_run().state is DetachedRunState.DETACHED
+        assert len(FakeDetachExecutor.submitted) == 1
+
+        assert run_cli(*args, "--attach", "--delete-all-output") == 1
+        delete = ["--delete-all-output", "--persistence-backend", str(backend)]
+        assert run_cli(*delete, "--dry-run") == 0
+        assert run_cli(*delete) == 1
+        other = tmp_path / "other.txt"
+        other.touch()
+        assert run_cli(*delete, "other.txt") == 0
+        assert not other.exists()
+        assert input_file.read_text() == "input for the remote job\n"
+        assert persistence.detached_run().state is DetachedRunState.DETACHED
+        assert not FakeDetachExecutor.attached
+
+        assert run_cli(*args, "--attach") == 0
+
+    assert len(FakeDetachExecutor.submitted) == 1
+    assert FakeDetachExecutor.attached == FakeDetachExecutor.submitted
+    assert (tmp_path / "out.txt").read_text() == "completed\n"
+    assert persistence.detached_run() is None
+
+
+def test_cli_report_after_run_requires_completing_attach(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Snakefile").write_text("""
+rule work:
+    output: report("out.txt")
+    shell: "touch {output}"
+""")
+    args = ["--executor", FAKE_EXECUTOR, "--jobs", "1"]
+    report_args = ["--report", "report.html", "--report-after-run"]
+    FakeDetachExecutor.reset()
+
+    with fake_executor_plugin():
+        assert run_cli(*args, "--detach", *report_args) == 1
+        assert not FakeDetachExecutor.submitted
+        assert not (tmp_path / ".snakemake").exists()
+        assert not (tmp_path / "report.html").exists()
+
+        assert run_cli(*args, "--detach") == 0
+        assert run_cli(*args, "--attach", *report_args) == 0
+
+    assert (tmp_path / "report.html").is_file()
+    assert (tmp_path / "out.txt").is_file()
 
 
 def test_detach_rejects_local_executor(tmp_path):
